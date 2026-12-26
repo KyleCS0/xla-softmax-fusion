@@ -2259,6 +2259,106 @@ TEST_F(LayoutAssignmentTest, BlockScaledDotCustomCallGetsDefaultLayout) {
   EXPECT_TRUE(LayoutUtil::IsMonotonicWithDim0Major(call->shape().layout()));
 }
 
+class DotReducedDimLayoutTest : public LayoutAssignmentTest {
+ protected:
+  // Runs layout assignment with xla_gpu_experimental_dot_keep_reduced_dim_minor
+  // set to `keep_minor` and checks the result against `pattern`.
+  void RunAndCheck(absl::string_view hlo_text, bool keep_minor,
+                   absl::string_view pattern) {
+    SCOPED_TRACE(keep_minor ? "flag on" : "flag off");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(hlo_text));
+    module->mutable_config()
+        .mutable_debug_options()
+        .set_xla_gpu_experimental_dot_keep_reduced_dim_minor(keep_minor);
+    ComputationLayout computation_layout(
+        module->entry_computation()->ComputeProgramShape(),
+        /*ignore_layouts=*/false);
+    GpuLayoutAssignment layout_assignment(&computation_layout, default_gpu_cc_,
+                                          default_device_description_);
+    ASSERT_OK(layout_assignment.Run(module.get()).status());
+    EXPECT_THAT(RunFileCheck(module->ToString(), pattern),
+                absl_testing::IsOkAndHolds(true));
+  }
+};
+
+// Grouped-query attention as emitted by jnp.einsum: the scores come out as
+// [kv_head, key, query * group], and the softmax max reduction is over keys,
+// behind a reshape, a transpose and the attention mask.
+TEST_F(DotReducedDimLayoutTest, KeepsSoftmaxDimensionOfAttentionScoresMinor) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule m
+    max {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      ROOT r = f32[] maximum(a, b)
+    }
+    ENTRY e {
+      keys = f32[32,2,8] parameter(0)
+      queries = f32[2,64,8] parameter(1)
+      mask = pred[16,32] parameter(2)
+      scores = f32[2,32,64] dot(keys, queries), lhs_batch_dims={1},
+          lhs_contracting_dims={2}, rhs_batch_dims={0},
+          rhs_contracting_dims={2}
+      split = f32[2,32,16,4] reshape(scores)
+      transpose = f32[16,2,4,32] transpose(split), dimensions={2,0,3,1}
+      mask_broadcast = pred[16,2,4,32] broadcast(mask), dimensions={0,3}
+      lowest = f32[] constant(-1e30)
+      lowest_broadcast = f32[16,2,4,32] broadcast(lowest), dimensions={}
+      masked = f32[16,2,4,32] select(mask_broadcast, transpose,
+          lowest_broadcast)
+      ninf = f32[] constant(-inf)
+      row_max = f32[16,2,4] reduce(masked, ninf), dimensions={3}, to_apply=max
+      row_max_reshape = f32[16,8] reshape(row_max)
+      row_max_broadcast = f32[16,8,32] broadcast(row_max_reshape),
+          dimensions={0,1}
+      masked_reshape = f32[16,8,32] reshape(masked)
+      ROOT sub = f32[16,8,32] subtract(masked_reshape, row_max_broadcast)
+    }
+  )";
+  RunAndCheck(kHlo, /*keep_minor=*/false, "// CHECK: f32[2,32,64]{2,1,0} dot(");
+  RunAndCheck(kHlo, /*keep_minor=*/true, "// CHECK: f32[2,32,64]{1,2,0} dot(");
+}
+
+TEST_F(DotReducedDimLayoutTest, LeavesDotWithoutDownstreamReductionAlone) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule m
+    ENTRY e {
+      lhs = f32[2,64,8] parameter(0)
+      rhs = f32[2,16,8] parameter(1)
+      dot = f32[2,64,16] dot(lhs, rhs), lhs_batch_dims={0},
+          lhs_contracting_dims={2}, rhs_batch_dims={0},
+          rhs_contracting_dims={2}
+      ROOT exp = f32[2,64,16] exponential(dot)
+    }
+  )";
+  RunAndCheck(kHlo, /*keep_minor=*/false, "// CHECK: f32[2,64,16]{2,1,0} dot(");
+  RunAndCheck(kHlo, /*keep_minor=*/true, "// CHECK: f32[2,64,16]{2,1,0} dot(");
+}
+
+// A dot cannot have a batch dimension minor-most, so the default layout stays.
+TEST_F(DotReducedDimLayoutTest, LeavesDotWithReducedBatchDimensionAlone) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule m
+    max {
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      ROOT r = f32[] maximum(a, b)
+    }
+    ENTRY e {
+      lhs = f32[2,64,8] parameter(0)
+      rhs = f32[2,16,8] parameter(1)
+      dot = f32[2,64,16] dot(lhs, rhs), lhs_batch_dims={0},
+          lhs_contracting_dims={2}, rhs_batch_dims={0},
+          rhs_contracting_dims={2}
+      ninf = f32[] constant(-inf)
+      ROOT r = f32[64,16] reduce(dot, ninf), dimensions={0}, to_apply=max
+    }
+  )";
+  RunAndCheck(kHlo, /*keep_minor=*/false, "// CHECK: f32[2,64,16]{2,1,0} dot(");
+  RunAndCheck(kHlo, /*keep_minor=*/true, "// CHECK: f32[2,64,16]{2,1,0} dot(");
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

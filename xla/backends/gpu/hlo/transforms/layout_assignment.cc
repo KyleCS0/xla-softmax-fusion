@@ -388,6 +388,107 @@ std::optional<int64_t> GetSingleNonScalarOperand(
   return result;
 }
 
+// Returns a layout for the dot's output that MatrixLayout supports and whose
+// minor-most dimension is `minor_dim`, trying the four group orders
+// MatrixLayout accepts: (batch, rows, cols), (batch, cols, rows), (rows, batch,
+// cols), (cols, batch, rows). Dimensions keep their logical order inside each
+// group.
+std::optional<Shape> DotShapeKeepingMinorDim(const HloInstruction* dot,
+                                             int64_t minor_dim) {
+  const DotDimensionNumbers& dnums = dot->dot_dimension_numbers();
+  const int64_t num_batch = dnums.lhs_batch_dimensions_size();
+  const int64_t num_rows = dot->operand(0)->shape().dimensions().size() -
+                           dnums.lhs_contracting_dimensions_size() - num_batch;
+  const int64_t rank = dot->shape().dimensions().size();
+  std::vector<int64_t> batch, rows, cols;
+  for (int64_t i = 0; i < rank; ++i) {
+    if (i < num_batch) {
+      batch.push_back(i);
+    } else if (i < num_batch + num_rows) {
+      rows.push_back(i);
+    } else {
+      cols.push_back(i);
+    }
+  }
+  const std::vector<std::vector<const std::vector<int64_t>*>> orders = {
+      {&batch, &rows, &cols},
+      {&batch, &cols, &rows},
+      {&rows, &batch, &cols},
+      {&cols, &batch, &rows}};
+  for (const auto& order : orders) {
+    std::vector<int64_t> major_to_minor;
+    for (const std::vector<int64_t>* group : order) {
+      major_to_minor.insert(major_to_minor.end(), group->begin(), group->end());
+    }
+    if (major_to_minor.empty() || major_to_minor.back() != minor_dim) {
+      continue;
+    }
+    Shape shape = dot->shape();
+    *shape.mutable_layout() =
+        LayoutUtil::MakeLayoutFromMajorToMinor(major_to_minor);
+    if (DotCanSupportShapeWithLayout(dot, shape)) {
+      return shape;
+    }
+  }
+  return std::nullopt;
+}
+
+// Follows the users of `dot` through layout-flexible ops (reshape, bitcast,
+// transpose, same-shape element-wise ops) to the first single-dimension reduce,
+// mapping dimensions back to the dot's output. Returns the dot output dimension
+// that the reduce reduces over, if it can be traced.
+std::optional<int64_t> DotDimReducedDownstream(const HloInstruction* dot) {
+  struct Item {
+    const HloInstruction* instr;
+    std::vector<int64_t> dim_map;  // per dimension of instr: dot dim or -1
+  };
+  std::vector<int64_t> identity(dot->shape().dimensions().size());
+  absl::c_iota(identity, 0);
+  std::vector<Item> stack = {{dot, identity}};
+  int64_t visited = 0;
+  while (!stack.empty() && visited++ < 64) {
+    Item item = std::move(stack.back());
+    stack.pop_back();
+    const HloInstruction* cur = item.instr;
+    for (const HloInstruction* user : cur->users()) {
+      if (!user->shape().IsArray()) continue;
+      const int64_t rank = user->shape().dimensions().size();
+      std::vector<int64_t> next(rank, -1);
+      switch (user->opcode()) {
+        case HloOpcode::kReduce: {
+          if (user->dimensions().size() != 1 || user->operand(0) != cur) {
+            continue;
+          }
+          const int64_t d = item.dim_map[user->dimensions(0)];
+          if (d >= 0) return d;
+          continue;
+        }
+        case HloOpcode::kReshape:
+        case HloOpcode::kBitcast:
+          for (const auto& [in, out] : ShapeUtil::DimensionsUnmodifiedByReshape(
+                   cur->shape(), user->shape())) {
+            next[out] = item.dim_map[in];
+          }
+          break;
+        case HloOpcode::kTranspose:
+          for (int64_t i = 0; i < rank; ++i) {
+            next[i] = item.dim_map[user->dimensions(i)];
+          }
+          break;
+        default:
+          if (!user->IsElementwise() ||
+              !ShapeUtil::SameDimensions(user->shape(), cur->shape())) {
+            continue;
+          }
+          next = item.dim_map;
+          break;
+      }
+      stack.push_back({user, std::move(next)});
+    }
+  }
+  return std::nullopt;
+}
+
 // Checks whether some of the instruction predecessors (going up a chain of
 // unary or elementwise binary operations) are packed. An instruction is
 // considered packed if it results in a sub-byte type.
@@ -1142,6 +1243,24 @@ absl::Status GpuLayoutAssignment::SetDotLayout(
       if ((constraint != nullptr) &&
           DotCanSupportShapeWithLayout(instruction, constraint->shape())) {
         return SetInstructionLayout(constraint->shape(), instruction);
+      }
+    }
+  }
+
+  // If a downstream reduction reduces over one dot output dimension, prefer a
+  // supported layout that keeps that dimension minor-most, so the reduction
+  // stays a row reduction.
+  if (instruction->GetModule()
+          ->config()
+          .debug_options()
+          .xla_gpu_experimental_dot_keep_reduced_dim_minor()) {
+    if (std::optional<int64_t> reduced = DotDimReducedDownstream(instruction)) {
+      if (std::optional<Shape> alt =
+              DotShapeKeepingMinorDim(instruction, *reduced)) {
+        VLOG(1) << "Keeping reduced dim minor: " << instruction->name()
+                << " reduced dim " << *reduced << " -> "
+                << alt->ToString(/*print_layout=*/true);
+        return SetInstructionLayout(*alt, instruction);
       }
     }
   }

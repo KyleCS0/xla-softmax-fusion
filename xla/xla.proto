@@ -2267,7 +2267,12 @@ message DebugOptions {
   // updated in place, or an operand of a custom call, dot or convolution).
   optional bool xla_gpu_experimental_while_loop_sink_broadcast_constants = 601;
 
-  // Next id: 605
+  // Let GPU layout assignment choose a dot output layout that keeps the
+  // dimension of a downstream single-dimension reduction minor-most. Default
+  // false.
+  optional bool xla_gpu_experimental_dot_keep_reduced_dim_minor = 605;
+
+  // Next id: 606
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.
