@@ -171,6 +171,24 @@ cc_library(
     ],
 )
 
+xla_cc_test(
+    name = "fusion_pipeline_test",
+    srcs = ["fusion_pipeline_test.cc"],
+    deps = [
+        ":fusion_pipeline",
+        "//xla/backends/gpu/hlo/analysis:alias_info",
+        "//xla/hlo/analysis:symbolic_map",
+        "//xla/hlo/pass:hlo_pass_pipeline",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/service:hlo_cost_analysis",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor:gpu_device_info_for_tests",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//mlir:IR",
+    ],
+)
+
 cc_library(
     name = "hoist_fusion_boundary_bitcasts",
     srcs = ["hoist_fusion_boundary_bitcasts.cc"],
